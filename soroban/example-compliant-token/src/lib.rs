@@ -151,10 +151,11 @@ impl CompliantTokenContract {
         );
         // --- End compliance check ---
 
-        // Execute transfer
+        // Execute transfer. Read the recipient balance only after debiting the
+        // sender, so a transfer to oneself leaves the balance unchanged.
+        e.storage().persistent().set(&from_key, &(balance - amount));
         let to_key = (BALANCE, to.clone());
         let to_balance: i128 = e.storage().persistent().get(&to_key).unwrap_or(0);
-        e.storage().persistent().set(&from_key, &(balance - amount));
         e.storage()
             .persistent()
             .set(&to_key, &(to_balance + amount));
@@ -365,6 +366,56 @@ mod test {
 
         assert_eq!(token.balance(&alice), 750);
         assert_eq!(token.balance(&bob), 250);
+    }
+
+    /// A transfer to oneself must leave the balance unchanged. The recipient's
+    /// balance has to be read after the sender's is debited, otherwise both
+    /// writes hit the same key and the second one credits tokens that were
+    /// never debited.
+    #[test]
+    fn test_self_transfer_does_not_mint() {
+        let e = Env::default();
+        e.mock_all_auths();
+
+        let policy_id = String::from_str(&e, "x-example-policy");
+        let registry_owner = Address::generate(&e);
+        let registry_addr = e.register(PredicateRegistryContract, (registry_owner.clone(),));
+        let registry_client =
+            predicate_registry::PredicateRegistryContractClient::new(&e, &registry_addr);
+        let (attester_sk, attester_pk) = generate_ed25519_keypair(&e);
+        registry_client.register_attester(&registry_owner, &attester_pk);
+
+        let admin = Address::generate(&e);
+        let token_addr = e.register(
+            CompliantTokenContract,
+            (admin.clone(), registry_addr.clone(), policy_id.clone()),
+        );
+        let token = CompliantTokenContractClient::new(&e, &token_addr);
+
+        let alice = Address::generate(&e);
+        token.mint(&alice, &1000);
+
+        let amount: i128 = 400;
+        let statement = Statement {
+            uuid: String::from_str(&e, "self-transfer-001"),
+            msg_sender: alice.clone(),
+            target: token_addr.clone(),
+            msg_value: amount,
+            encoded_sig_and_args: encode_transfer_call(&e, &alice, &alice, amount),
+            policy: policy_id.clone(),
+            expiration: e.ledger().timestamp() + 600,
+        };
+        let hash = registry_client.hash_statement(&statement);
+        let attestation = Attestation {
+            uuid: statement.uuid.clone(),
+            expiration: statement.expiration,
+            attester: attester_pk,
+            signature: sign_hash(&e, &attester_sk, &hash),
+        };
+
+        token.transfer(&alice, &alice, &amount, &attestation);
+
+        assert_eq!(token.balance(&alice), 1000);
     }
 
     /// An attestation approved for a specific recipient must not be usable to
